@@ -1,0 +1,103 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "auto-collapse",
+  "name": "Auto Collapse",
+  "version": "1.0.0",
+  "description": "Collapses sidebar projects you have already checked: nothing unread, no agent working or waiting, and not the workspace you are in. Projects open again when something needs you.",
+  "author": {
+    "name": "rolottr",
+    "url": "https://github.com/rolottr"
+  },
+  "repository": "https://github.com/rolottr/orca-collapse",
+  "homepage": "https://github.com/rolottr/orca-collapse",
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "cover": {
+    "path": "images/cover.webp",
+    "alt": "A sidebar with five example projects: two checked projects collapsed, two that need you open with a bell, and the one you are in open"
+  },
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "pluginApi": 1,
+  "main": "main.mjs",
+  "contributes": {
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "commands": [
+      {
+        "id": "auto-collapse.collapse-checked",
+        "title": "Auto Collapse: Collapse all checked projects now"
+      }
+    ],
+    "settings": [
+      {
+        "key": "mode",
+        "title": "Auto collapse",
+        "description": "On: collapse a project once you have checked it. Off: leave the sidebar alone.",
+        "type": "string",
+        "enum": [
+          "on",
+          "off"
+        ],
+        "enumLabels": [
+          "On",
+          "Off"
+        ],
+        "default": "on"
+      },
+      {
+        "key": "autoExpand",
+        "title": "Expand projects that need you",
+        "description": "Open a collapsed project again when one of its workspaces gets an unread result or an agent asks for input.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "keepWorkingOpen",
+        "title": "Keep projects with a working agent open",
+        "description": "When off, a project whose agents are still working collapses too, and opens again when they finish (if the option above is on).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "excludedProjects",
+        "title": "Projects never to collapse",
+        "description": "Project ids such as github:owner/repo, separated by commas or new lines.",
+        "type": "string",
+        "multiline": true,
+        "default": "",
+        "placeholder": "github:rolottr/orca-collapse"
+      },
+      {
+        "key": "userDataPath",
+        "title": "Orca data folder (advanced)",
+        "description": "Leave empty to use Orca's default profile folder. Set it if you run Orca with ORCA_USER_DATA_PATH.",
+        "type": "string",
+        "default": ""
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}
