@@ -43,6 +43,12 @@ The worker runs on the `workspace.changed` event (you switched workspace) and th
 0.6 s after the event and again about 2.5 s after it, so the unread flag has time to settle. The
 plugin remembers each section's last state in its own storage, because Orca stops idle workers.
 
+If you have paired servers, the worker also polls their workspaces sequentially every 2 minutes via
+the `orca` CLI (`environment list`, `worktree ps --environment`, and `project setups --environment`,
+caching environments and setups for 10 minutes) and merges them under `runtime:<envId>` so remote
+project sections collapse and expand alongside local ones. Local events use only the local runtime
+socket without spawning CLI processes.
+
 ## Install
 
 This plugin needs Orca **1.4.246 or later**. That is the first release with plugin settings and
