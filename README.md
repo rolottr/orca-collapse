@@ -45,9 +45,11 @@ plugin remembers each section's last state in its own storage, because Orca stop
 
 If you have paired servers, the worker also polls their workspaces sequentially every 2 minutes via
 the `orca` CLI (`environment list`, `worktree ps --environment`, and `project setups --environment`,
-caching environments and setups for 10 minutes) and merges them under `runtime:<envId>` so remote
-project sections collapse and expand alongside local ones. Local events use only the local runtime
-socket without spawning CLI processes.
+caching environments and setups for 10 minutes, and forwarding the **Orca data folder** setting as
+`ORCA_USER_DATA_PATH` when set). Paired-server polling runs independently from local event handling
+so a slow or offline server never blocks local sidebar updates. Each paired server's own workspaces
+are merged under `runtime:<envId>`, while any SSH target hosts on that server keep their own host
+ids. Local events use only the local runtime socket without spawning CLI processes.
 
 ## Install
 
@@ -92,6 +94,6 @@ collects no data.
 ## Development
 
 ```sh
-node --test          # planning logic: section keys, states, transitions
+node --test          # planning logic, paired-server polling, and worker lifecycle
 orca plugin validate .
 ```
