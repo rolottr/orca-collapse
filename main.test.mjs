@@ -136,6 +136,293 @@ test('a section takes its most urgent workspace; unknown repos fall back to repo
   assert.deepEqual(states, { 'project:github:o/a': 'attention', 'repo:z': 'clean' })
 })
 
+test('folder workspaces collapse and expand their project group and leave busy groups alone', () => {
+  const states = classifySections({
+    worktrees: [
+      wt('folder-workspace:clean'),
+      wt('folder-workspace:attention', { unread: true }),
+      wt('folder-workspace:busy', { agents: [{ state: 'working' }] }),
+      wt('folder-workspace:busy')
+    ],
+    groups: [{ id: 'clean' }, { id: 'busy' }, { id: 'attention' }],
+    setups: [],
+    ui,
+    keepWorkingOpen: true
+  })
+  assert.deepEqual(states, {
+    'project-group:clean': 'clean',
+    'project-group:attention': 'attention',
+    'project-group:busy': 'busy'
+  })
+  const plan = planCollapse({
+    states,
+    previous: { 'project-group:clean': 'busy', 'project-group:attention': 'clean' },
+    collapsed: new Set(['project-group:attention']),
+    excluded: new Set(),
+    autoExpand: true
+  })
+  assert.deepEqual(plan, { collapse: ['project-group:clean'], expand: ['project-group:attention'] })
+})
+
+test('folder workspaces share a project group across selected hosts while repo keys stay host-scoped', () => {
+  const { worktrees, setups } = mergePairedServerData([wt('folder-workspace:shared')], [], [{
+    envId: 'paired',
+    worktrees: [wt('folder-workspace:shared', { isActive: true }), wt('repo-without-setup')],
+    setups: []
+  }])
+  const states = classifySections({
+    worktrees,
+    setups,
+    ui: { workspaceHostScope: 'selected', visibleWorkspaceHostIds: ['local', 'runtime:paired'] },
+    keepWorkingOpen: true
+  })
+  assert.deepEqual(states, {
+    'project-group:shared': 'busy',
+    'repo:repo-without-setup:host:runtime:paired': 'clean'
+  })
+})
+
+test('mixed groups follow child transitions through nested ancestors and honor settings', () => {
+  const repos = [{ id: 'child', projectGroupId: 'inner' }]
+  const groups = [{ id: 'outer', parentGroupId: null }, { id: 'inner', parentGroupId: 'outer' }]
+  const classify = (extra, options = {}) => classifySections({
+    ...mergePairedServerData([wt('folder-workspace:outer'), wt('child', extra)], [], [], repos),
+    groups, ui, keepWorkingOpen: true, ...options
+  })
+  const working = classify({ agents: [{ state: 'working' }] })
+  const attention = classify({ unread: true })
+  const clean = classify({})
+  const keys = ['project-group:inner', 'project-group:outer', 'repo:child']
+  const plan = (states, previous, collapsed, autoExpand = true) => planCollapse({
+    states, previous, collapsed: new Set(collapsed), excluded: new Set(), autoExpand
+  })
+  assert.deepEqual(Object.keys(working).sort(), keys)
+  assert.ok(keys.every(key => working[key] === 'busy'))
+  assert.deepEqual(plan(working, {}, []), { collapse: [], expand: [] })
+  assert.deepEqual(plan(attention, working, keys).expand.sort(), keys)
+  assert.deepEqual(plan(attention, working, keys, false).expand, [])
+  assert.deepEqual(plan(clean, attention, []).collapse.sort(), keys)
+  assert.deepEqual(classify({ agents: [{ state: 'working' }] }, { keepWorkingOpen: false }), clean)
+  const excludedChild = classify({}, { excluded: new Set(['repo:child']) })
+  assert.equal(excludedChild['project-group:outer'], 'busy')
+  assert.deepEqual(classify({ isArchived: true, unread: true }), { 'project-group:outer': 'clean' })
+})
+
+test('mixed groups use membership from the owning runtime and only visible hosts', () => {
+  const merged = mergePairedServerData([wt('same')], [], [{
+    envId: 'paired', worktrees: [wt('same', { unread: true })],
+    repos: [{ id: 'same', projectGroupId: 'remote-group' }]
+  }], [{ id: 'same', projectGroupId: 'local-group' }])
+  const groups = [{ id: 'local-group' }, { id: 'remote-group', parentGroupId: 'parent' }, { id: 'parent' }]
+  const classify = scope => classifySections({ ...merged, groups, ui: scope, keepWorkingOpen: true })
+  assert.equal(classify(ui)['project-group:parent'], 'attention')
+  assert.deepEqual(classify({ workspaceHostScope: 'local' }), {
+    'repo:same': 'clean', 'repo:same:host:runtime:paired': 'attention', 'project-group:local-group': 'clean'
+  })
+  const remote = classify({ workspaceHostScope: 'all', visibleWorkspaceHostIds: ['runtime:paired'] })
+  assert.equal(remote['project-group:local-group'], undefined)
+  assert.equal(remote['project-group:remote-group'], 'attention')
+})
+
+test('mixed groups with missing membership or missing parents defer clean collapses', () => {
+  const worktrees = [wt('folder-workspace:outer'), wt('child', { isActive: true })]
+  for (const repos of [undefined, [], [{ id: 'child', projectGroupId: 'unlisted' }]]) {
+    const states = classifySections({
+      ...mergePairedServerData(worktrees, [], [], repos),
+      groups: [{ id: 'outer' }], ui, keepWorkingOpen: true
+    })
+    const plan = planCollapse({ states, previous: {}, collapsed: new Set(), excluded: new Set(), sweep: true })
+    assert.deepEqual(plan.collapse, [])
+    assert.equal(states['repo:child'], 'busy')
+  }
+})
+
+test('unlisted folder group leaves unrelated idle groups eligible and respects manual state on recovery', () => {
+  const orphan = 'project-group:missing'
+  const idle = 'project-group:idle'
+  const parent = 'project-group:parent'
+  const groups = [{ id: 'idle' }, { id: 'parent' }]
+  const classify = (extra, catalog, previous) => classifySections({
+    worktrees: [wt('folder-workspace:idle'), wt('folder-workspace:parent'), wt('folder-workspace:missing', extra)],
+    setups: [], groups: catalog, completeGroupCatalog: true, ui, previous, keepWorkingOpen: true
+  })
+  const plan = (states, previous, collapsed) => planCollapse({
+    states, previous, collapsed: new Set(collapsed), excluded: new Set(), autoExpand: true
+  })
+  // The missing group had been clean and manually opened before disappearing from the catalog.
+  const previous = { [orphan]: 'clean', [idle]: 'busy', [parent]: 'clean' }
+  for (const extra of [{}, { isActive: true }, { unread: true }]) {
+    const first = classify(extra, groups, {})
+    assert.deepEqual(plan(first, {}, [orphan]), { collapse: [idle, parent], expand: [] })
+    assert.deepEqual(plan(first, {}, []), { collapse: [idle, parent], expand: [] })
+    const states = classify(extra, groups, previous)
+    assert.deepEqual(plan(states, previous, []), { collapse: [idle], expand: [] })
+    assert.deepEqual(plan(states, previous, [orphan, parent]), { collapse: [idle], expand: [] })
+    const stored = mergePersistedStates(states, previous)
+    assert.equal(stored[orphan], 'clean')
+    assert.deepEqual(plan(classify(extra, groups, stored), stored, []), { collapse: [], expand: [] })
+  }
+  const restored = [...groups, { id: 'missing', parentGroupId: 'parent' }]
+  const stored = mergePersistedStates(classify({ unread: true }, groups, previous), previous)
+  const busy = classify({ isActive: true }, restored, stored)
+  assert.equal(busy[parent], 'busy')
+  assert.deepEqual(plan(busy, stored, []), { collapse: [], expand: [] })
+  const attention = classify({ unread: true }, restored, busy)
+  assert.deepEqual(plan(attention, busy, [parent, orphan]).expand.sort(), [orphan, parent])
+  const clean = classify({}, restored, attention)
+  assert.deepEqual(plan(clean, attention, []).collapse.sort(), [orphan, parent])
+})
+
+test('unlisted folder group with uncertain ancestry keeps the conservative fallback', () => {
+  for (const opts of [
+    { completeGroupCatalog: false },
+    { completeGroupCatalog: true, incompleteActivity: true },
+    { completeGroupCatalog: true, groups: [{ id: 'idle' }, { id: 'child', parentGroupId: 'missing' }] }
+  ]) {
+    const states = classifySections({
+      worktrees: [wt('folder-workspace:missing', { unread: true }), wt('folder-workspace:idle')],
+      groups: [{ id: 'idle' }], setups: [], ui, keepWorkingOpen: true, ...opts
+    })
+    assert.equal(states['project-group:idle'], 'unknown')
+    assert.deepEqual(planCollapse({ states, previous: {}, collapsed: new Set(), excluded: new Set(), sweep: true }).collapse, [])
+  }
+})
+
+test('worker: unlisted folder group can be isolated only with complete visible runtime data', async () => {
+  const env = createMockOrca()
+  let scope = 'all'
+  let paired = true
+  let truncated = false
+  let groupList = { groups: [{ id: 'idle' }] }
+  let collapsedGroups = []
+  const rpcCall = async (_path, method, params) => {
+    if (method === 'ui.get') return { ui: { groupBy: 'repo', workspaceHostScope: scope, collapsedGroups } }
+    if (method === 'worktree.ps') return {
+      worktrees: [wt('folder-workspace:idle'), wt('folder-workspace:missing', { unread: true })], truncated
+    }
+    if (method === 'projectGroup.list') {
+      if (!groupList) throw new Error('group catalog unavailable')
+      return groupList
+    }
+    if (method === 'repo.list') return { repos: [] }
+    if (method === 'projectHostSetup.list') return { setups: [] }
+    if (method === 'ui.set') collapsedGroups = params.collapsedGroups
+    return {}
+  }
+  const runCli = async ([cmd]) => {
+    if (cmd === 'environment') return { environments: paired ? [{ id: 'paired' }] : [] }
+    if (cmd === 'worktree') return { worktrees: [] }
+    return { setups: [] }
+  }
+  const sweep = () => env.runCommand('auto-collapse.collapse-checked')
+  try {
+    activate(env.orca, { rpcCall, runCli, remotePollMs: 60_000 })
+    await waitFor(() => env.store.has('sectionStates'))
+    await sweep()
+    assert.deepEqual(collapsedGroups, [])
+    scope = 'local'
+    await sweep()
+    assert.deepEqual(collapsedGroups, ['project-group:idle'])
+    collapsedGroups = []
+    scope = 'all'
+    paired = false
+    truncated = true
+    await sweep()
+    assert.deepEqual(collapsedGroups, [])
+    truncated = false
+    groupList = null
+    await sweep()
+    assert.deepEqual(collapsedGroups, [])
+    groupList = { groups: [{ id: 'idle' }], truncated: true }
+    await sweep()
+    assert.deepEqual(collapsedGroups, [])
+    groupList.truncated = false
+    await sweep()
+    assert.deepEqual(collapsedGroups, ['project-group:idle'])
+  } finally {
+    deactivate()
+  }
+})
+
+test('mixed groups preserve manual state across incomplete snapshots and handle parent cycles', () => {
+  const previous = { 'project-group:outer': 'clean' }
+  const opts = { ui, previous, keepWorkingOpen: true, setups: [] }
+  const states = classifySections({ ...opts, worktrees: [wt('folder-workspace:outer')], incompleteActivity: true })
+  assert.deepEqual(mergePersistedStates(states, previous), previous)
+  const cycle = classifySections({
+    ...opts, worktrees: [wt('folder-workspace:a', { unread: true })],
+    groups: [{ id: 'a', parentGroupId: 'b' }, { id: 'b', parentGroupId: 'a' }]
+  })
+  assert.deepEqual(cycle, { 'project-group:a': 'attention', 'project-group:b': 'attention' })
+})
+
+test('worker: mixed groups reconcile paired membership, failed reads and visibility', async () => {
+  const env = createMockOrca()
+  const sweep = () => env.runCommand('auto-collapse.collapse-checked')
+  let collapsedGroups = ['project-group:outer', 'project-group:inner']
+  let scope = 'all'
+  let failPairedActivity = false
+  let failMembership = false
+  let truncated = false
+  let remoteUnread = true
+  let localUnread = false
+  let pairedCalls = 0
+  const rpcCall = async (_path, method, params) => {
+    if (method === 'ui.get') return { ui: { groupBy: 'repo', workspaceHostScope: scope, collapsedGroups } }
+    if (method === 'worktree.ps') {
+      return { worktrees: [wt('folder-workspace:outer'), wt('sibling', { unread: localUnread })], truncated }
+    }
+    if (method === 'repo.list') return { repos: [{ id: 'sibling', projectGroupId: 'outer' }] }
+    if (method === 'projectGroup.list') return { groups: [{ id: 'outer' }, { id: 'inner', parentGroupId: 'outer' }] }
+    if (method === 'projectHostSetup.list') return { setups: [] }
+    if (method === 'ui.set') collapsedGroups = params.collapsedGroups
+    return {}
+  }
+  const runCli = async ([cmd]) => {
+    pairedCalls++
+    if (cmd === 'environment') return { environments: [{ id: 'paired' }] }
+    if (cmd === 'project') return { setups: [] }
+    if (cmd === 'worktree') {
+      if (failPairedActivity) throw new Error('offline')
+      return { worktrees: [wt('child', { unread: remoteUnread })] }
+    }
+    if (failMembership) throw new Error('catalog unavailable')
+    return { repos: [{ id: 'child', projectGroupId: 'inner' }] }
+  }
+  try {
+    activate(env.orca, { rpcCall, runCli, remotePollMs: 60_000, debounceMs: 1 })
+    await waitFor(() => env.store.get('sectionStates')?.['project-group:outer'] === 'attention')
+    assert.deepEqual(collapsedGroups, ['repo:sibling'])
+    failMembership = true
+    await sweep()
+    assert.deepEqual(collapsedGroups, ['repo:sibling'])
+    failPairedActivity = true
+    await sweep()
+    assert.deepEqual(collapsedGroups, ['repo:sibling'])
+    scope = 'local'
+    truncated = true
+    await sweep()
+    assert.deepEqual(collapsedGroups, ['repo:sibling'])
+    truncated = false
+    await sweep()
+    assert.ok(collapsedGroups.includes('project-group:outer'))
+    scope = 'all'
+    failPairedActivity = false
+    failMembership = false
+    remoteUnread = false
+    await sweep()
+    assert.ok(collapsedGroups.includes('project-group:inner'))
+    const callsBeforeLocalEvent = pairedCalls
+    localUnread = true
+    env.emit('workspace.changed')
+    await waitFor(() => !collapsedGroups.includes('project-group:outer'))
+    assert.ok(collapsedGroups.includes('project-group:inner'))
+    assert.equal(pairedCalls, callsBeforeLocalEvent)
+  } finally {
+    deactivate()
+  }
+})
+
 test('collapses on the transition to clean only, so a section opened by hand stays open', () => {
   const base = { collapsed: new Set(), excluded: new Set(), autoExpand: true }
   const states = { 'project:x': 'clean' }
@@ -332,11 +619,13 @@ test('paired-server fetcher runs strictly sequentially, caches metadata, and pre
     'environment list',
     'worktree ps --limit 300 --environment env-1',
     'project setups --environment env-1',
+    'repo list --environment env-1',
     'worktree ps --limit 300 --environment env-2',
-    'project setups --environment env-2'
+    'project setups --environment env-2',
+    'repo list --environment env-2'
   ])
 
-  // Second call within cache window only refreshes worktrees; transient env-2 failure retains prior snapshot.
+  // Within the cache window refresh activity and membership. A failed runtime retains its prior worktrees.
   calls.length = 0
   clock += 120_000
   failEnv2 = true
@@ -346,6 +635,7 @@ test('paired-server fetcher runs strictly sequentially, caches metadata, and pre
   assert.deepEqual(second.incompleteEnvIds, [])
   assert.deepEqual(calls, [
     'worktree ps --limit 300 --environment env-1',
+    'repo list --environment env-1',
     'worktree ps --limit 300 --environment env-2'
   ])
   assert.equal(second.bundles[1].worktrees.length, 1)
@@ -445,7 +735,8 @@ test('paired-server fetcher handles initial vs cached environment list failure, 
   assert.deepEqual(calls, [
     { cmd: 'environment list', userDataPath: '/profile-b' },
     { cmd: 'worktree ps --limit 300 --environment env-1', userDataPath: '/profile-b' },
-    { cmd: 'project setups --environment env-1', userDataPath: '/profile-b' }
+    { cmd: 'project setups --environment env-1', userDataPath: '/profile-b' },
+    { cmd: 'repo list --environment env-1', userDataPath: '/profile-b' }
   ])
 })
 
@@ -600,7 +891,7 @@ test('worker: slow remote poll does not block local events or collapse from stal
 
     // Now unblock the slow remote poll; follow-up reconcile reads fresh local state (B is still busy!).
     remoteGate.resolve()
-    await waitFor(() => cliCalls === 3)
+    await waitFor(() => cliCalls === 4)
     await new Promise((r) => setTimeout(r, 30))
 
     // Project B was NOT collapsed from stale state, and manually-opened remote project stayed open.
