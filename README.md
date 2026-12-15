@@ -23,8 +23,11 @@ The plugin acts only when a section **changes** state. If you open a checked pro
 stays open until something in it changes and it becomes checked again. To tidy everything at once,
 run **Auto Collapse: Collapse all checked projects now** from the command palette.
 
-The plugin works only when the sidebar is grouped by project. It never touches other groupings or
-your own project groups.
+The plugin runs only when the sidebar is grouped by project. Visible folder and repository workspaces
+also count toward their Project Group and its known parent groups. A group collapses when all its
+visible children become checked. Your active workspace keeps an open group open. A working agent does the same
+when **Keep projects with a working agent open** is on. When a child starts needing you,
+**Expand projects that need you** reopens its collapsed group and known ancestors if enabled.
 
 ## How it works
 
@@ -34,6 +37,8 @@ local runtime socket the way the `orca` CLI does. It reads the socket and token 
 
 - `worktree.ps` gives each workspace's `unread`, `isActive` and agent states.
 - `projectHostSetup.list` maps each repo to its sidebar section key, `project:<projectId>`.
+- `repo.list` gives each local repo's group membership, and `projectGroup.list` gives the parent
+  links. Folder workspaces use the shared sidebar key `project-group:<groupId>` across hosts.
 - `ui.get` / `ui.set` read and write `collapsedGroups`, the list Orca saves when you collapse a
   section. Main sends every UI change to the window as `ui:stateChanged`, and the window applies it
   live. A paired phone's sidebar changes reach the desktop through this same path.
@@ -44,12 +49,17 @@ The worker runs on the `workspace.changed` event (you switched workspace) and th
 plugin remembers each section's last state in its own storage, because Orca stops idle workers.
 
 If you have paired servers, the worker also polls their workspaces sequentially every 2 minutes via
-the `orca` CLI (`environment list`, `worktree ps --environment`, and `project setups --environment`,
-caching environments and setups for 10 minutes, and forwarding the **Orca data folder** setting as
-`ORCA_USER_DATA_PATH` when set). Paired-server polling runs independently from local event handling
-so a slow or offline server never blocks local sidebar updates. Each paired server's own workspaces
+the `orca` CLI. It reads activity with `worktree ps` and group membership with `repo list` for each
+paired environment. It caches the results of `environment list` and `project setups` for 10 minutes
+and forwards the **Orca data folder** setting as `ORCA_USER_DATA_PATH` when set.
+Paired-server polling runs independently from local event handling, so a slow or offline server
+never blocks local sidebar updates. Each paired server's own workspaces
 are merged under `runtime:<envId>`, while any SSH target hosts on that server keep their own host
 ids. Local events use only the local runtime socket without spawning CLI processes.
+
+The paired CLI cannot list remote groups, so parent links known only to a paired server may be
+unavailable. In the all-host view, the plugin may defer collapsing idle groups if it cannot tell
+which group contains an active child.
 
 ## Install
 
@@ -78,8 +88,8 @@ the runtime socket. It asks for these capabilities:
 To see what the plugin collapsed and opened, run `orca plugin logs rolottr.auto-collapse` (or
 `local.auto-collapse` for a development folder).
 
-The plugin reads only Orca's own state on this machine. It sends nothing over the network and
-collects no data.
+The plugin reads Orca's state locally and, if you have paired servers, through Orca's CLI.
+It collects no telemetry.
 
 ## Settings (Settings → Plugins → Auto Collapse)
 
