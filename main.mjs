@@ -23,6 +23,7 @@ const FOLLOW_UP_MS = 2_500
 
 const ATTENTION_AGENT_STATES = new Set(['blocked', 'waiting'])
 const RANK = { clean: 0, busy: 1, attention: 2 }
+const FOLDER_WORKSPACE_PREFIX = 'folder-workspace:'
 
 // ---------------------------------------------------------------------------------------------
 // Paired servers (via Orca CLI — sequential & cached to avoid spawning parallel CLI processes)
@@ -124,9 +125,14 @@ function normalizeRemoteExecutionHostId(executionHostId, normalizedHostId, runti
   return trimmed
 }
 
-/** Merge paired-server worktrees and setups into the same shape as local runtime RPC results. */
-export function mergePairedServerData(localWorktrees, localSetups, remoteBundles) {
-  const worktrees = [...(localWorktrees ?? [])]
+// Repo IDs belong to one runtime. Resolve membership before combining the snapshots.
+function withGroupMembership(worktrees, repos) {
+  const memberships = new Map((repos ?? []).map(repo => [repo.id, repo.projectGroupId ?? null]))
+  return (worktrees ?? []).map(w => ({ ...w, projectGroupId: memberships.get(w.repoId) }))
+}
+
+export function mergePairedServerData(localWorktrees, localSetups, remoteBundles, localRepos) {
+  const worktrees = withGroupMembership(localWorktrees, localRepos)
   const setups = [...(localSetups ?? [])]
   for (const bundle of remoteBundles ?? []) {
     const runtimeHostId = `runtime:${bundle.envId}`
@@ -135,8 +141,12 @@ export function mergePairedServerData(localWorktrees, localSetups, remoteBundles
       const executionHostId = normalizeRemoteExecutionHostId(s.executionHostId, hostId, runtimeHostId)
       setups.push({ ...s, hostId, executionHostId })
     }
-    for (const w of bundle.worktrees ?? []) {
-      worktrees.push({ ...w, hostId: normalizeRemoteHostId(w.hostId, runtimeHostId) })
+    for (const w of withGroupMembership(bundle.worktrees, bundle.repos)) {
+      worktrees.push({
+        ...w,
+        staleGroupActivity: bundle.staleWorktrees,
+        hostId: normalizeRemoteHostId(w.hostId, runtimeHostId)
+      })
     }
   }
   return { worktrees, setups }
@@ -175,11 +185,13 @@ export function createPairedServerFetcher({
 
     const cliOpts = { userDataPath: normalizedUserDataPath }
     const ts = now()
+    let incompleteDiscovery = false
     if (forceMetadata || !cachedEnvs || ts - cachedEnvsAt >= SETUPS_CACHE_MS) {
       try {
         const res = await runCli(['environment', 'list'], cliOpts)
         if (gen !== generation) return { bundles: [], discoveryFailed: true, incompleteEnvIds: [] }
-        cachedEnvs = Array.isArray(res?.environments) ? res.environments : []
+        if (!Array.isArray(res?.environments)) throw new Error('missing environments')
+        cachedEnvs = res.environments
         cachedEnvsAt = ts
         const activeIds = new Set(cachedEnvs.map((e) => e?.id).filter(Boolean))
         for (const id of cachedByEnv.keys()) {
@@ -190,6 +202,8 @@ export function createPairedServerFetcher({
         if (gen !== generation || !cachedEnvs) {
           return { bundles: [], discoveryFailed: true, incompleteEnvIds: [] }
         }
+        incompleteDiscovery = true
+        cachedEnvsAt = -Infinity
       }
     }
 
@@ -201,10 +215,17 @@ export function createPairedServerFetcher({
 
       let worktrees
       let worktreesOk = false
+      let truncated = false
+      let omittedHosts = []
       try {
         const psRes = await runCli(['worktree', 'ps', '--limit', '300', '--environment', env.id], cliOpts)
         if (gen !== generation) return { bundles: [], discoveryFailed: true, incompleteEnvIds: [] }
-        worktrees = Array.isArray(psRes?.worktrees) ? psRes.worktrees : []
+        if (!Array.isArray(psRes?.worktrees)) throw new Error('missing worktrees')
+        worktrees = psRes.worktrees
+        truncated = psRes.truncated === true
+        omittedHosts = (psRes.hostScope?.omittedHostIds ?? [])
+          .filter(host => !host.startsWith('runtime:'))
+          .map(host => normalizeRemoteHostId(host, `runtime:${env.id}`))
         worktreesOk = true
       } catch (error) {
         log(`paired-server worktree ps failed (${env.id}): ${error?.message ?? error}`)
@@ -213,7 +234,7 @@ export function createPairedServerFetcher({
           worktrees = prev.worktrees
         } else {
           incompleteEnvIds.push(env.id)
-          bundles.push({ envId: env.id, worktrees: [], setups: prev?.setups ?? [] })
+          bundles.push({ envId: env.id, worktrees: [], setups: prev?.setups ?? [], staleWorktrees: true })
           continue
         }
       }
@@ -240,10 +261,20 @@ export function createPairedServerFetcher({
       if (!hasSetups) {
         incompleteEnvIds.push(env.id)
       }
+      let repos
+      if (worktreesOk && worktrees.length) {
+        try {
+          const result = await runCli(['repo', 'list', '--environment', env.id], cliOpts)
+          if (Array.isArray(result?.repos)) repos = result.repos
+        } catch (error) {
+          log(`paired-server repo list failed (${env.id}): ${error?.message ?? error}`)
+        }
+        if (gen !== generation) return { bundles: [], discoveryFailed: true, incompleteEnvIds: [] }
+      }
       cachedByEnv.set(env.id, { worktrees, setups, setupsAt, hasWorktrees: true, hasSetups })
-      bundles.push({ envId: env.id, worktrees, setups })
+      bundles.push({ envId: env.id, worktrees, setups, repos, truncated, omittedHosts, staleWorktrees: !worktreesOk })
     }
-    return { bundles, discoveryFailed: false, incompleteEnvIds }
+    return { bundles, discoveryFailed: false, incompleteDiscovery, incompleteEnvIds }
   }
 
   fetchPairedServers.reset = reset
@@ -313,18 +344,94 @@ export function classifyWorkspace(worktree, { keepWorkingOpen }) {
   return 'clean'
 }
 
+function visibleHostIds(ui) {
+  const scope = ui.workspaceHostScope ?? 'all'
+  return ui.visibleWorkspaceHostIds ?? (scope === 'all' ? null : [scope])
+}
+
+function groupActivityIncomplete(localPs, remote, ui) {
+  const visible = visibleHostIds(ui)
+  // SSH hosts may belong to either runtime. A paired snapshot never contains the desktop's local host.
+  const localVisible = !visible || visible.some(host => !host.startsWith('runtime:'))
+  if (localPs.truncated && localVisible) return true
+  const remoteVisible = !visible || visible.some(host => host !== 'local')
+  if ((remote.discoveryFailed || remote.incompleteDiscovery) && remoteVisible) return true
+  const isVisible = host => !visible || visible.includes(host)
+  const pairedHosts = new Set(remote.bundles.map(bundle => `runtime:${bundle.envId}`))
+  if (localPs.hostScope?.omittedHostIds?.some(host => isVisible(host) && !pairedHosts.has(host))) return true
+  return remote.bundles.some(bundle => {
+    if (bundle.omittedHosts?.some(isVisible)) return true
+    if (!bundle.truncated && !bundle.staleWorktrees) return false
+    return !visible || visible.some(host =>
+      host === `runtime:${bundle.envId}` || (host !== 'local' && !host.startsWith('runtime:'))
+    )
+  })
+}
+
+function recordState(states, key, state) {
+  if (!(key in states) || RANK[state] > RANK[states[key]]) states[key] = state
+}
+
+function isExcluded(key, excluded) {
+  const projectId = key.startsWith('project:') ? key.slice('project:'.length).split(/:host:|::/)[0] : null
+  return excluded.has(key) || (projectId && excluded.has(projectId))
+}
+
 /** Section key → its most urgent workspace state. */
-export function classifySections({ worktrees, setups, ui, keepWorkingOpen }) {
+export function classifySections({
+  worktrees, setups, groups = [], ui, keepWorkingOpen, completeGroupCatalog = false,
+  incompleteActivity = false, previous = {}, excluded = new Set()
+}) {
   const keyByRepo = buildSectionKeyByRepo(setups)
-  const hostScoped = ui.workspaceHostScope !== 'all' || (ui.visibleWorkspaceHostIds ?? null) !== null
+  const parents = new Map(groups.map(group => [group.id, group.parentGroupId ?? null]))
+  const referencedGroups = new Set([...parents.values(), ...worktrees.map(worktree => worktree.projectGroupId)])
+  const visible = visibleHostIds(ui)
+  const hostScoped = ui.workspaceHostScope !== 'all' || ui.visibleWorkspaceHostIds != null
   const states = {}
+  let uncertain = incompleteActivity
+  let missingMembership = false
   for (const worktree of worktrees) {
     if (worktree.isArchived) continue
-    let key = keyByRepo.get(worktree.repoId) ?? `repo:${worktree.repoId}`
-    const hostId = worktree.hostId ?? 'local'
-    if (hostScoped && hostId !== 'local') key = `${key}:host:${hostId}`
-    const state = classifyWorkspace(worktree, { keepWorkingOpen })
-    if (!(key in states) || RANK[state] > RANK[states[key]]) states[key] = state
+    const { repoId } = worktree
+    const host = worktree.hostId ?? 'local'
+    let state = classifyWorkspace(worktree, { keepWorkingOpen })
+    let group = typeof repoId === 'string' && repoId.startsWith(FOLDER_WORKSPACE_PREFIX)
+      ? repoId.slice(FOLDER_WORKSPACE_PREFIX.length) : null
+    // Orca renders no header or ancestor path for a folder absent from the complete sidebar catalog.
+    if (group && completeGroupCatalog && !incompleteActivity && !parents.has(group) && !referencedGroups.has(group)) {
+      const key = `project-group:${group}`
+      if (key in previous) states[key] = 'unknown'
+      continue
+    }
+    if (!group) {
+      const base = keyByRepo.get(repoId) ?? `repo:${repoId}`
+      const key = hostScoped && host !== 'local' ? `${base}:host:${host}` : base
+      recordState(states, key, state)
+      if (state === 'clean' && isExcluded(key, excluded)) state = 'busy'
+      group = worktree.projectGroupId
+    }
+    if ((visible && !visible.includes(host)) || worktree.staleGroupActivity) continue
+    const seen = new Set()
+    while (group && !seen.has(group)) {
+      seen.add(group)
+      const key = `project-group:${group}`
+      if (state === 'clean' && excluded.has(key)) state = 'busy'
+      recordState(states, key, state)
+      group = parents.get(group)
+    }
+    // Missing repo or ancestor lookup. A known ungrouped repo or root ends at null.
+    if (group === undefined) {
+      missingMembership = true
+      if (state !== 'clean') uncertain = true
+    }
+  }
+  if (uncertain || missingMembership) {
+    // An unobserved child could belong to any clean group. Known activity can still open its ancestors.
+    for (const key of new Set([...Object.keys(previous), ...Object.keys(states)])) {
+      if (key.startsWith('project-group:') && (!states[key] || (uncertain && states[key] === 'clean'))) {
+        states[key] = 'unknown'
+      }
+    }
   }
   return states
 }
@@ -338,8 +445,7 @@ export function planCollapse({ states, previous, collapsed, excluded, autoExpand
   const collapse = []
   const expand = []
   for (const [key, state] of Object.entries(states)) {
-    const projectId = key.startsWith('project:') ? key.slice('project:'.length).split(/:host:|::/)[0] : null
-    if (excluded.has(key) || (projectId && excluded.has(projectId))) continue
+    if (isExcluded(key, excluded)) continue
     const was = previous[key]
     if (state === 'clean' && !collapsed.has(key) && (sweep || was !== 'clean')) collapse.push(key)
     if (state === 'attention' && autoExpand && collapsed.has(key) && was !== 'attention') expand.push(key)
@@ -357,6 +463,11 @@ export function mergePersistedStates(
   { remoteIncomplete = false, incompleteEnvIds = [] } = {}
 ) {
   const next = { ...states }
+  for (const [key, state] of Object.entries(next)) {
+    if (state !== 'unknown') continue
+    if (previous?.[key]) next[key] = previous[key]
+    else delete next[key]
+  }
   const incompleteSet = new Set(incompleteEnvIds)
   if (!remoteIncomplete && incompleteSet.size === 0) return next
   const runtimeMarker = ':host:runtime:'
@@ -500,33 +611,54 @@ export default function activate(
     // Only project sections are ours; other groupings use other keys.
     if (stopped || ui?.groupBy !== 'repo') return
 
-    const [{ worktrees: localWorktrees }, { setups: localSetups }] = await Promise.all([
+    const [localPs, { setups: localSetups }, repoList, groupList] = await Promise.all([
       call('worktree.ps'),
-      call('projectHostSetup.list')
+      call('projectHostSetup.list'),
+      call('repo.list').catch(() => null),
+      call('projectGroup.list').catch(() => null)
     ])
     if (stopped) return
-    const { worktrees, setups } = mergePairedServerData(localWorktrees, localSetups, cachedRemote.bundles)
+    if (!Array.isArray(localPs?.worktrees)) throw new Error('worktree.ps missing worktrees')
+    const previous = (await orca.storage.get(STATE_KEY)) ?? {}
+    if (stopped) return
+    const excluded = parseList(settings.excludedProjects)
+    const remote = cachedRemote
+    const { worktrees, setups } = mergePairedServerData(
+      localPs.worktrees, localSetups, remote.bundles, Array.isArray(repoList?.repos) ? repoList.repos : []
+    )
+    // The paired CLI does not expose group catalogs. A paired view can have additional parent links.
+    const localCatalogCoversView = remote.bundles.length === 0 || visibleHostIds(ui)?.every(host => host === 'local')
     const states = classifySections({
       worktrees,
       setups,
+      groups: Array.isArray(groupList?.groups) ? groupList.groups : [],
+      completeGroupCatalog: localCatalogCoversView && Array.isArray(groupList?.groups) && !groupList.truncated &&
+        Array.isArray(repoList?.repos) && !repoList.truncated,
+      incompleteActivity: groupActivityIncomplete(localPs, remote, ui),
+      previous,
+      excluded,
       ui,
       keepWorkingOpen: settings.keepWorkingOpen !== false
     })
-    const previous = (await orca.storage.get(STATE_KEY)) ?? {}
-    if (stopped) return
     const plan = planCollapse({
       states,
       previous,
       collapsed: new Set(ui.collapsedGroups ?? []),
-      excluded: parseList(settings.excludedProjects),
+      excluded,
       autoExpand: settings.autoExpand !== false,
       sweep
     })
 
     if (plan.collapse.length > 0 || plan.expand.length > 0) {
       // Apply the diff to a fresh read so a toggle you made meanwhile is kept.
-      const fresh = new Set((await call('ui.get')).ui?.collapsedGroups ?? [])
-      if (stopped) return
+      const { ui: freshUi } = await call('ui.get')
+      if (stopped || freshUi?.groupBy !== 'repo') return
+      if (remote !== cachedRemote || JSON.stringify(visibleHostIds(ui)) !== JSON.stringify(visibleHostIds(freshUi))) {
+        pendingRun = true
+        pendingSweep ||= sweep
+        return
+      }
+      const fresh = new Set(freshUi.collapsedGroups ?? [])
       for (const key of plan.collapse) fresh.add(key)
       for (const key of plan.expand) fresh.delete(key)
       await call('ui.set', { collapsedGroups: [...fresh] })
@@ -535,8 +667,8 @@ export default function activate(
     }
     if (stopped) return
     const nextStored = mergePersistedStates(states, previous, {
-      remoteIncomplete: cachedRemote.discoveryFailed,
-      incompleteEnvIds: cachedRemote.incompleteEnvIds
+      remoteIncomplete: remote.discoveryFailed,
+      incompleteEnvIds: remote.incompleteEnvIds
     })
     await orca.storage.set(STATE_KEY, nextStored)
   }
